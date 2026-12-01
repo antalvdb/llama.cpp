@@ -5,6 +5,7 @@
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "log.h"
+#include "igtree.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
@@ -82,7 +83,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"igtree",         COMMON_SPECULATIVE_TYPE_IGTREE}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -2877,6 +2879,111 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+// IGTree lookup: a static decision tree over the last few tokens, trained
+// offline and stored as GGUF. Each node holds the most frequent next token
+// and how often it was seen, which gives a confidence for free: drafting stops
+// at the first prediction below p_min or with fewer than min_count examples.
+struct common_speculative_impl_igtree : public common_speculative_impl {
+    common_params_speculative_igtree params;
+
+    // read-only, shared across all sequences
+    common_igtree tree;
+
+    bool gated = false;
+
+    common_speculative_impl_igtree(
+            const common_params_speculative & params,
+            uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_IGTREE, n_seq, params.igtree.n_max)
+        , params(params.igtree)
+    {
+        SPC_TRC("%s", "adding speculative implementation 'igtree'\n");
+
+        std::string err;
+        if (!tree.load(this->params.model, err)) {
+            SPC_ERR("failed to load IGTree '%s': %s\n", this->params.model.c_str(), err.c_str());
+            GGML_ABORT("Couldn't read IGTree file");
+        }
+
+        // token IDs are baked into the tree: it only works with the vocabulary it was built for
+        if (params.draft.ctx_tgt != nullptr) {
+            const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(params.draft.ctx_tgt));
+            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+            uint64_t h = common_igtree::vocab_hash_init();
+            for (int32_t i = 0; i < std::min(n_vocab, (int32_t) tree.vocab_size()); i++) {
+                h = common_igtree::vocab_hash_add(h, llama_vocab_get_text(vocab, i));
+            }
+            if (n_vocab != (int32_t) tree.vocab_size() || h != tree.vocab_hash()) {
+                SPC_ERR("IGTree '%s' was built for another vocabulary (%u tokens) than the target model's (%d tokens)\n",
+                        this->params.model.c_str(), tree.vocab_size(), n_vocab);
+                GGML_ABORT("IGTree vocabulary mismatch");
+            }
+        }
+
+        gated = tree.has_counts() && (this->params.p_min > 0.0f || this->params.min_count > 0);
+        if (!tree.has_counts() && (this->params.p_min > 0.0f || this->params.min_count > 0)) {
+            SPC_WRN("IGTree '%s' has no counts - p_min and min_count are ignored\n", this->params.model.c_str());
+        }
+
+        SPC_INF("igtree: '%s', %zu nodes, window %u, n_max=%d, p_min=%.2f, min_count=%d%s\n",
+                tree.name().c_str(), (size_t) tree.node_count(), tree.window_size(),
+                this->params.n_max, this->params.p_min, this->params.min_count, gated ? "" : " (ungated)");
+    }
+
+    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
+        // noop
+    }
+
+    void draft_one(common_speculative_draft_params & dparams) {
+        auto & result = *dparams.result;
+        const auto & prompt = *dparams.prompt;
+
+        // the last tokens of the context, oldest first, padded at the start
+        const size_t n = tree.window_size();
+        std::vector<llama_token> window(n, tree.pad_token());
+        window[n - 1] = dparams.id_last;
+        for (size_t i = 0; i + 1 < n && i < prompt.size(); ++i) {
+            window[n - 2 - i] = prompt[prompt.size() - 1 - i];
+        }
+
+        result.clear();
+        for (int i = 0; i < params.n_max; ++i) {
+            const auto p = tree.predict(window.data());
+            if (p.token < 0) {
+                break;
+            }
+            if (gated && (p.prob() < params.p_min || (int64_t) p.count < params.min_count)) {
+                break;
+            }
+            result.push_back(p.token);
+
+            std::rotate(window.begin(), window.begin() + 1, window.end());
+            window[n - 1] = p.token;
+        }
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            draft_one(dp);
+        }
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
+        // noop
+    }
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2947,6 +3054,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_IGTREE:         return "igtree";
         default:                                     return "unknown";
     }
 }
@@ -3049,6 +3157,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_IGTREE:
+                n_max = std::max(n_max, std::max(0, spec->igtree.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3338,7 +3449,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3347,6 +3458,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_IGTREE, !params.igtree.model.empty());
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
@@ -3453,6 +3565,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_IGTREE: {
+                impls.push_back(std::make_unique<common_speculative_impl_igtree>(config.params, n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -3472,6 +3588,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_IGTREE:
                 return false;
             default:
                 return true;

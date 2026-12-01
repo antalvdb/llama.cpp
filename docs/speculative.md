@@ -186,6 +186,20 @@ See:
 
 - #5479, #6828, #6848
 
+### IGTree (`igtree`)
+
+An IGTree is a decision tree over the last few tokens of the context, trained offline on a text collection and stored as a GGUF file.
+Each node holds the most frequent next token and how often it was seen. A draft is built by looking up one token at a time;
+it stops at the first prediction whose probability is below `--spec-igtree-p-min` or that is supported by fewer than
+`--spec-igtree-min-count` training examples. The file is memory-mapped and shared by all slots; no draft model is run.
+
+The tree stores token IDs, so it only works with the vocabulary it was built for. This is checked at start-up.
+It pays off on text that resembles the training text of the tree (for example a tree built from legal text, used for legal text).
+
+```bash
+llama-server -m model.gguf --spec-igtree-model tree.gguf
+```
+
 ### n-gram Map (`ngram-simple`, `ngram-map-*`)
 
 These implementations search the token history for patterns and use matching sequences as draft candidates.
@@ -287,7 +301,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|igtree]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -436,6 +450,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `draft-lilicorr` | Use a LiliCorr draft model (DFlash + candidate scorer conditioned on the target's hidden state) |
 | `draft-mtp` | Use Multi Token Prediction (MTP) heads from the main model |
 | `ngram-cache` | Use n-gram cache lookup |
+| `igtree` | Look up drafts in a static IGTree file |
 | `ngram-simple` | Use simple n-gram pattern matching |
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
 | `ngram-map-k4v` | Use n-gram pattern matching with n-gram-keys and up to four m-gram values (experimental) |

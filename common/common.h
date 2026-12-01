@@ -187,6 +187,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_IGTREE,         // lookup in a static IGTree (decision tree over the last tokens)
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -391,6 +392,14 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_igtree {
+    std::string model; // path of the IGTree GGUF file
+
+    int32_t n_max     = 5;    // maximum number of tokens to draft
+    float   p_min     = 0.8f; // stop drafting below this probability of the predicted token
+    int32_t min_count = 2;    // stop drafting when fewer training examples support the predicted token
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -406,6 +415,8 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+
+    common_params_speculative_igtree igtree;
 
     bool has_dft() const {
         return !draft.mparams.empty();

@@ -95,6 +95,7 @@ add_library(${TARGET}
     llguidance.cpp
     log.cpp
     log.h
+    igtree.h
     ngram-cache.cpp
     ngram-cache.h
     ngram-map.cpp

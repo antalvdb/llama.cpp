@@ -4364,6 +4364,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
+        {"--spec-igtree-model"}, "FNAME",
+        "IGTree file (GGUF) for lookup-based speculative decoding; also enables --spec-type igtree (default: unused)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.igtree.model = value;
+            params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_IGTREE);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_IGTREE_MODEL"));
+    add_opt(common_arg(
+        {"--spec-igtree-n-max"}, "N",
+        string_format("maximum number of tokens to draft from the IGTree (default: %d)", params.speculative.igtree.n_max),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 1024) {
+                throw std::invalid_argument("igtree n-max must be between 0 and 1024 inclusive");
+            }
+            params.speculative.igtree.n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-igtree-p-min"}, "P",
+        string_format("stop an IGTree draft below this probability of the predicted token (default: %.2f)", (double) params.speculative.igtree.p_min),
+        [](common_params & params, const std::string & value) {
+            const float p = std::stof(value);
+            if (p < 0.0f || p > 1.0f) {
+                throw std::invalid_argument("igtree p-min must be between 0 and 1 inclusive");
+            }
+            params.speculative.igtree.p_min = p;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-igtree-min-count"}, "N",
+        string_format("stop an IGTree draft when fewer than N training examples support the predicted token (default: %d)", params.speculative.igtree.min_count),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("igtree min-count must not be negative");
+            }
+            params.speculative.igtree.min_count = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
         [](common_params & params, int value) {

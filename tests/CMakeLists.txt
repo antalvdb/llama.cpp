@@ -283,6 +283,9 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+# IGTree reader used by the igtree speculative type
+llama_build_and_test(test-igtree.cpp)
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context
